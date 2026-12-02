@@ -29,19 +29,19 @@ interface BlockChanges {
   text?: string;
   done?: boolean;
   important?: boolean;
+  completedAt?: string | null;
 }
 
 interface BlockProps extends BlockChanges {
   id?: string;
   createdAt?: string;
-  completedAt?: string | null;
 }
 
 const now = () => new Date().toISOString();
 
 const isBlockType = (type: unknown): type is BlockType => BLOCK_TYPES.includes(type as BlockType);
 
-function applyChanges(block: Block, { type, text, done, important }: BlockChanges): Block {
+function applyChanges(block: Block, { type, text, done, important, completedAt }: BlockChanges): Block {
   if (isBlockType(type) && type !== block.type) {
     block.type = type;
     if (type === 'todo') Object.assign(block, { done: false, important: false, completedAt: null });
@@ -55,7 +55,8 @@ function applyChanges(block: Block, { type, text, done, important }: BlockChange
   if (block.type !== 'todo') return block;
   if (typeof done === 'boolean' && done !== block.done) {
     block.done = done;
-    block.completedAt = done ? now() : null;
+    const time = typeof completedAt === 'string' ? Date.parse(completedAt) : NaN;
+    block.completedAt = done ? (Number.isFinite(time) ? new Date(time).toISOString() : now()) : null;
   }
   if (typeof important === 'boolean') block.important = important;
   return block;

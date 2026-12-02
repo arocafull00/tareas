@@ -1,6 +1,7 @@
 import { newBlock, applyChanges, insertIndex, taskMoveIndices, toWhatsApp, fromWhatsApp } from '@/lib/shared';
 import type { Block, BlockChanges, BlockProps, BlockType, Data, List, TaskPlacement } from '@/lib/shared';
 import type { Api, ApiError } from '@/lib/api';
+import { completionDayLabels, completionDays } from '@/lib/completed';
 import { toast } from 'sonner';
 import { play } from 'cuelume';
 import { initDictation } from './dictation-controller';
@@ -33,6 +34,11 @@ const ui = {
   tabList: $('tab-list'),
   content: $('content'),
   page: $('page'),
+  completed: $('completed'),
+  completedToggle: $('completed-toggle'),
+  completedCount: $('completed-count'),
+  completedPanel: $('completed-panel'),
+  completedGroups: $('completed-groups'),
   toolbar: $('toolbar'),
   copy: $('copy'),
   template: Object.assign(document.createElement('template'), { innerHTML: BLOCK_HTML }),
@@ -53,10 +59,13 @@ const prefs = {
   },
 };
 
-const CACHE_KEYS = ['data', 'queue', 'activeList'];
+const COMPLETED_PREF = 'collapsedCompletedLists';
+const collapsedCompletedLists = new Set(prefs.get<string[]>(COMPLETED_PREF, []));
+const CACHE_KEYS = ['data', 'queue', 'activeList', COMPLETED_PREF];
 
 export function clearCache() {
   cancelDictation();
+  collapsedCompletedLists.clear();
   for (const key of CACHE_KEYS) {
     try {
       localStorage.removeItem(key);
@@ -73,6 +82,7 @@ let pendingRender = false;
 let dictating = false;
 
 const nodes = new Map<string, HTMLElement>();
+const dayNodes = new Map<string, HTMLElement>();
 const dirty = new Set<string>();
 const queue = prefs.get<[string, unknown[]][]>('queue', []);
 let syncing = false;
@@ -92,7 +102,7 @@ function activeList() {
 }
 
 const byId = (id: string) => data.blocks.find(b => b.id === id);
-function pageBlocks(listId: string) {
+function copyBlocks(listId: string) {
   const blocks = data.blocks.filter(b => b.listId === listId);
   for (let i = 0; i < blocks.length; i++) {
     let end = i;
@@ -108,6 +118,24 @@ function lineOf(el: Element): HTMLElement;
 function lineOf(el: string | Element | null | undefined): HTMLElement | null | undefined;
 function lineOf(el: string | Element | null | undefined) {
   return (typeof el === 'string' ? nodes.get(el) : el)?.querySelector<HTMLElement>('.line');
+}
+
+function siblingBlock(el: HTMLElement, placement: TaskPlacement) {
+  const sibling = placement === 'before' ? el.previousElementSibling : el.nextElementSibling;
+  return sibling?.matches('.block') ? sibling as HTMLElement : null;
+}
+
+function navigationNeighbor(el: HTMLElement, placement: TaskPlacement) {
+  const sibling = siblingBlock(el, placement);
+  if (sibling || ui.completed.hidden || ui.completedPanel.inert) return sibling;
+  const group = el.parentElement;
+  if (group === ui.page) {
+    return placement === 'after' ? ui.completedGroups.querySelector('.block') : null;
+  }
+  if (placement === 'before') {
+    return group?.previousElementSibling?.lastElementChild ?? ui.completed.previousElementSibling;
+  }
+  return group?.nextElementSibling?.querySelector('.block') ?? null;
 }
 
 function closestLine(node: Node | null) {
@@ -180,6 +208,7 @@ async function drain() {
 }
 
 async function refresh() {
+  updateCompletionDayLabels();
   if (!api || document.hidden) return;
   if (queue.length) return drain();
   if (syncing) return;
@@ -373,6 +402,7 @@ function removeList(id: string) {
   if (data.lists.length === 1) return toast.error('No se puede borrar la única lista');
   data.lists = data.lists.filter(l => l.id !== id);
   data.blocks = data.blocks.filter(b => b.listId !== id);
+  if (collapsedCompletedLists.delete(id)) prefs.set(COMPLETED_PREF, [...collapsedCompletedLists]);
   send('removeList', id);
   render();
 }
@@ -426,13 +456,72 @@ function newList() {
   focusEnd();
 }
 
+function updateCompletedDisclosure(listId: string) {
+  const open = !collapsedCompletedLists.has(listId);
+  if (ui.completed.dataset.open === String(open)) return;
+  ui.completed.dataset.open = String(open);
+  ui.completedToggle.setAttribute('aria-expanded', String(open));
+  ui.completedPanel.inert = !open;
+}
+
+function setCompletedOpen(open: boolean) {
+  const list = activeList();
+  if (!list || open === !collapsedCompletedLists.has(list.id)) return;
+  if (open) collapsedCompletedLists.delete(list.id);
+  else collapsedCompletedLists.add(list.id);
+  prefs.set(COMPLETED_PREF, [...collapsedCompletedLists]);
+  updateCompletedDisclosure(list.id);
+}
+
+function updateCompletionDayLabels() {
+  const label = completionDayLabels();
+  for (const [day, group] of dayNodes) {
+    const heading = group.firstElementChild!;
+    const text = label(day);
+    if (heading.textContent !== text) heading.textContent = text;
+  }
+}
+
+function placeAt(parent: HTMLElement, child: HTMLElement, index: number) {
+  const current = parent.children[index];
+  if (child !== current) parent.insertBefore(child, current ?? null);
+}
+
+function renderCompleted(blocks: Block[], listId: string) {
+  const days = completionDays(blocks);
+  ui.completed.hidden = blocks.length === 0;
+  const count = String(blocks.length);
+  if (ui.completedCount.textContent !== count) ui.completedCount.textContent = count;
+  updateCompletedDisclosure(listId);
+  let index = 0;
+  for (const [day, items] of days) {
+    let group = dayNodes.get(day);
+    if (!group) {
+      group = document.createElement('div');
+      group.className = 'completed-day';
+      const heading = document.createElement('h3');
+      heading.className = 'completed-date';
+      group.append(heading);
+      dayNodes.set(day, group);
+    }
+    placeAt(ui.completedGroups, group, index++);
+    items.forEach((block, i) => placeAt(group, blockEl(block), i + 1));
+  }
+  for (const [day, group] of dayNodes) {
+    if (days.has(day)) continue;
+    group.remove();
+    dayNodes.delete(day);
+  }
+  updateCompletionDayLabels();
+}
+
 function renderPage(list: List) {
-  let blocks = pageBlocks(list.id);
+  const blocks = data.blocks.filter(b => b.listId === list.id);
   if (!blocks.length) {
     const block = newBlock(list.id);
     data.blocks.push(block);
     send('insertBlocks', list.id, null, [block]);
-    blocks = [block];
+    blocks.push(block);
   }
   const keep = new Set(blocks.map(b => b.id));
   for (const [id, el] of nodes) {
@@ -441,11 +530,14 @@ function renderPage(list: List) {
     nodes.delete(id);
     dirty.delete(id);
   }
-  blocks.forEach((b, i) => {
-    const el = blockEl(b);
-    if (ui.page.children[i] !== el) ui.page.insertBefore(el, ui.page.children[i] || null);
-  });
-  for (const el of nodes.values()) {
+  const completed: Block[] = [];
+  let index = 0;
+  for (const block of blocks) {
+    if (block.type === 'todo' && block.done) completed.push(block);
+    else placeAt(ui.page, blockEl(block), index++);
+  }
+  renderCompleted(completed, list.id);
+  for (const el of ui.page.querySelectorAll<HTMLElement>(':scope > .block')) {
     const buttons = el.querySelectorAll<HTMLButtonElement>('[data-move]');
     let movable = false;
     for (const button of buttons) {
@@ -496,10 +588,11 @@ function update(id: string, changes: BlockChanges) {
   const block = byId(id);
   if (!block) return;
   const previousType = block.type;
+  const wasDone = !!block.done;
   if ('text' in changes) dirty.delete(id);
   applyChanges(block, changes);
-  send('updateBlock', id, changes);
-  if (block.type !== previousType) reorder(nodes.get(id)!);
+  send('updateBlock', id, !wasDone && block.done ? { ...changes, completedAt: block.completedAt } : changes);
+  if (block.type !== previousType || !!block.done !== wasDone) reorder(nodes.get(id)!);
   else blockEl(block);
   renderTabs();
   updateToolbar();
@@ -519,18 +612,16 @@ function toggleDone(id: string) {
   update(id, { done: !block.done });
   const el = nodes.get(id)!;
   play(block.done ? 'success' : 'toggle', { theme: 'press' });
-  if (block.done && !reducedMotion.matches) {
+  if (block.done && !ui.completedPanel.inert && !reducedMotion.matches) {
     el.classList.remove('just-done');
     void el.offsetWidth;
     el.classList.add('just-done');
   }
-  reorder(el);
 }
 
 function taskNeighbor(el: HTMLElement, placement: TaskPlacement) {
-  const sibling = (placement === 'before' ? el.previousElementSibling : el.nextElementSibling) as HTMLElement | null;
-  return el.dataset.type === 'todo' && sibling?.dataset.type === 'todo'
-    && sibling.classList.contains('done') === el.classList.contains('done') ? sibling : null;
+  const sibling = siblingBlock(el, placement);
+  return el.dataset.type === 'todo' && sibling?.dataset.type === 'todo' ? sibling : null;
 }
 
 function moveTask(el: HTMLElement, placement: TaskPlacement) {
@@ -552,16 +643,32 @@ function reorder(moved: HTMLElement) {
   const scrollTop = ui.content.scrollTop;
   const focused = document.activeElement as HTMLElement | null;
   const offset = focused?.classList.contains('line') ? caretOffset(focused) : null;
-  const before = new Map([...nodes].map(([id, el]) => [id, el.getBoundingClientRect().top]));
+  const adjacent = siblingBlock(moved, 'after') || siblingBlock(moved, 'before');
+  const originalParent = moved.parentElement;
+  const before = new Map<string, number>();
+  if (!reducedMotion.matches) {
+    for (const [id, el] of nodes) {
+      if (!el.closest('[inert]')) before.set(id, el.getBoundingClientRect().top);
+    }
+  }
   renderPage(activeList()!);
-  if (focused && focused !== document.activeElement && ui.page.contains(focused)) {
-    if (offset !== null) setCaret(focused, offset, { preventScroll: true });
-    else focused.focus({ preventScroll: true });
+  if (focused && ui.page.contains(focused)) {
+    if (focused.closest('[inert]')) {
+      const next = lineOf(adjacent);
+      if (next) setCaret(next, 0, { preventScroll: true });
+      else ui.completedToggle.focus({ preventScroll: true });
+    } else if (focused !== document.activeElement) {
+      if (offset !== null) setCaret(focused, offset, { preventScroll: true });
+      else focused.focus({ preventScroll: true });
+    }
   }
   ui.content.scrollTop = scrollTop;
   if (reducedMotion.matches) return;
-  for (const [id, el] of nodes) {
-    const dy = (before.get(id) ?? 0) - el.getBoundingClientRect().top;
+  for (const [id, top] of before) {
+    const el = nodes.get(id);
+    if (!el || el.closest('[inert]')) continue;
+    if (el === moved && el.parentElement !== originalParent) continue;
+    const dy = top - el.getBoundingClientRect().top;
     if (!dy) continue;
     el.animate(
       { transform: [`translateY(${dy}px)`, 'none'], zIndex: el === moved ? [1, 1] : [0, 0] },
@@ -585,7 +692,7 @@ const caretOffset = (line: HTMLElement) => rangeToCaret(line).toString().length;
 const collapsed = () => getSelection()!.isCollapsed;
 
 function setCaret(line: HTMLElement | null | undefined, offset = 0, options?: FocusOptions) {
-  if (!line) return;
+  if (!line || line.closest('[inert]')) return;
   line.focus(options);
   const range = document.createRange();
   const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
@@ -607,7 +714,7 @@ function setCaret(line: HTMLElement | null | undefined, offset = 0, options?: Fo
 }
 
 function focusEnd() {
-  const last = ui.page.lastElementChild;
+  const last = ui.completed.previousElementSibling;
   if (last) setCaret(lineOf(last), Infinity);
 }
 
@@ -621,7 +728,7 @@ function splitBlock(el: HTMLElement) {
   const range = getSelection()!.getRangeAt(0);
   range.deleteContents();
   if (caretOffset(line) === 0 && line.textContent) {
-    createBlocks(block.listId, (el.previousElementSibling as HTMLElement | null)?.dataset.id ?? null, [{ type: block.type }]);
+    createBlocks(block.listId, siblingBlock(el, 'before')?.dataset.id ?? null, [{ type: block.type }]);
     return setCaret(line, 0);
   }
   const tail = document.createRange();
@@ -648,13 +755,13 @@ function backspaceAtStart(el: HTMLElement) {
   flushText();
   const block = byId(el.dataset.id!)!;
   if (block.type !== 'text') return update(block.id, { type: 'text' });
-  const prev = el.previousElementSibling as HTMLElement | null;
+  const prev = siblingBlock(el, 'before');
   if (prev) mergeInto(prev, el);
 }
 
 function deleteAtEnd(el: HTMLElement) {
   flushText();
-  const next = el.nextElementSibling as HTMLElement | null;
+  const next = siblingBlock(el, 'after');
   if (next) mergeInto(el, next);
 }
 
@@ -666,7 +773,7 @@ function caretRect(line: HTMLElement) {
 
 function moveVertical(el: HTMLElement, dir: number, e: KeyboardEvent) {
   const line = lineOf(el);
-  const target = lineOf(dir < 0 ? el.previousElementSibling : el.nextElementSibling);
+  const target = lineOf(navigationNeighbor(el, dir < 0 ? 'before' : 'after'));
   if (!target) return;
   const r = caretRect(line);
   const box = line.getBoundingClientRect();
@@ -701,6 +808,7 @@ function markdownShortcut(el: HTMLElement) {
   const typed = before.toString().replace(/ /g, ' ');
   const hit = SHORTCUTS.find(([re]) => re.test(typed));
   if (!hit) return false;
+  if (hit[1].done) setCompletedOpen(true);
   before.deleteContents();
   updateEmpty(el);
   update(el.dataset.id!, { ...hit[1], text: toMarkup(line) });
@@ -732,6 +840,7 @@ function paste(el: HTMLElement, e: ClipboardEvent) {
   const [first, ...rest] = parsed;
   const text = toMarkup(line) + first.text;
   const changes = !line.textContent && block.type === 'text' ? { ...first, text } : { text };
+  if (rest.length ? rest.at(-1)!.done : changes.done) setCompletedOpen(true);
   line.innerHTML = toHtml(text);
   updateEmpty(el);
   update(id, changes);
@@ -767,7 +876,9 @@ function format(cmd: string) {
 let lastBlockId = '';
 
 function currentBlockEl() {
-  return document.activeElement?.closest?.<HTMLElement>('.block') || nodes.get(lastBlockId) || (ui.page.lastElementChild as HTMLElement | null);
+  const last = nodes.get(lastBlockId);
+  return document.activeElement?.closest<HTMLElement>('.block') ||
+    (last && !last.closest('[inert]') ? last : ui.completed.previousElementSibling as HTMLElement | null);
 }
 
 function prepareDictation() {
@@ -877,13 +988,19 @@ function onKeyDown(el: HTMLElement, e: KeyboardEvent) {
   if (e.shiftKey || ctrl || e.altKey) return;
   if (e.key === 'ArrowUp') moveVertical(el, -1, e);
   if (e.key === 'ArrowDown') moveVertical(el, 1, e);
-  if (e.key === 'ArrowLeft' && collapsed() && caretOffset(line) === 0 && el.previousElementSibling) {
-    e.preventDefault();
-    setCaret(lineOf(el.previousElementSibling), Infinity);
+  if (e.key === 'ArrowLeft' && collapsed() && caretOffset(line) === 0) {
+    const target = lineOf(navigationNeighbor(el, 'before'));
+    if (target) {
+      e.preventDefault();
+      setCaret(target, Infinity);
+    }
   }
-  if (e.key === 'ArrowRight' && collapsed() && caretOffset(line) === line.textContent.length && el.nextElementSibling) {
-    e.preventDefault();
-    setCaret(lineOf(el.nextElementSibling), 0);
+  if (e.key === 'ArrowRight' && collapsed() && caretOffset(line) === line.textContent.length) {
+    const target = lineOf(navigationNeighbor(el, 'after'));
+    if (target) {
+      e.preventDefault();
+      setCaret(target, 0);
+    }
   }
 }
 
@@ -897,7 +1014,7 @@ function bindBlock(el: HTMLElement) {
   el.querySelector<HTMLElement>('.check')!.onclick = () => toggleDone(id);
   el.querySelector<HTMLElement>('.star')!.onclick = () => update(id, { important: !byId(id)?.important });
   el.querySelector<HTMLElement>('.delete')!.onclick = () => {
-    const next = el.nextElementSibling || el.previousElementSibling;
+    const next = navigationNeighbor(el, 'after') || navigationNeighbor(el, 'before');
     removeBlock(id);
     if (next?.isConnected) setCaret(lineOf(next), Infinity);
   };
@@ -995,12 +1112,13 @@ ui.page.addEventListener('dragstart', e => {
 
 ui.content.addEventListener('mousedown', e => {
   if (e.target !== ui.content && e.target !== ui.page) return;
-  const last = ui.page.lastElementChild as HTMLElement | null;
-  if (!last || e.clientY < last.getBoundingClientRect().bottom) return;
+  if (!activeList()) return;
+  const last = ui.completed.previousElementSibling as HTMLElement | null;
+  const bottom = ui.completed.hidden ? last : ui.completed;
+  if (bottom && e.clientY < bottom.getBoundingClientRect().bottom) return;
   e.preventDefault();
-  const block = byId(last.dataset.id!);
-  if (block?.type === 'text' && !lineOf(last).textContent) return setCaret(lineOf(last), 0);
-  const [created] = createBlocks(activeList()!.id, last.dataset.id!, [{}]);
+  if (last?.dataset.type === 'text' && !lineOf(last).textContent) return setCaret(lineOf(last), 0);
+  const [created] = createBlocks(activeList()!.id, last?.dataset.id ?? null, [{}]);
   setCaret(lineOf(created.id), 0);
 });
 
@@ -1012,7 +1130,7 @@ let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 async function copyPage() {
   flushText();
   try {
-    await navigator.clipboard.writeText(toWhatsApp(pageBlocks(activeList()!.id)));
+    await navigator.clipboard.writeText(toWhatsApp(copyBlocks(activeList()!.id)));
   } catch {
     return toast.error('No se pudo copiar al portapapeles');
   }
@@ -1026,6 +1144,7 @@ async function copyPage() {
 }
 
 ui.copy.onclick = copyPage;
+ui.completedToggle.onclick = () => setCompletedOpen(ui.completedPanel.inert);
 const cancelDictation = initDictation(prepareDictation);
 document.addEventListener('selectionchange', updateToolbar);
 

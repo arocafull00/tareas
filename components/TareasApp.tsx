@@ -92,7 +92,22 @@ const Shell = memo(function Shell() {
       </div>
 
       <main id="content" className="content">
-        <div id="page" className="page"></div>
+        <div id="page" className="page">
+          <section id="completed" className="t-acc completed" data-open="true" hidden>
+            <h2 className="completed-heading">
+              <button id="completed-toggle" className="t-acc-head completed-toggle" type="button" aria-expanded="true" aria-controls="completed-panel">
+                <span className="t-acc-chevron" aria-hidden="true">
+                  <svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" /></svg>
+                </span>
+                Completadas
+                <span id="completed-count" className="completed-count"></span>
+              </button>
+            </h2>
+            <div id="completed-panel" className="t-acc-panel">
+              <div id="completed-groups" className="t-acc-panel-inner"></div>
+            </div>
+          </section>
+        </div>
       </main>
     </>
   );
