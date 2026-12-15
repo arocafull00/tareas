@@ -924,8 +924,23 @@ function prepareDictation() {
   };
 }
 
+function setTypeAcross(range: Range, type: BlockType) {
+  flushText();
+  const sel = getSelection()!;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = sel;
+  const blocks = Array.from(ui.page.querySelectorAll<HTMLElement>(':scope > .block'))
+    .filter(el => range.intersectsNode(lineOf(el)))
+    .map(el => byId(el.dataset.id!)!)
+    .filter(Boolean);
+  const next = blocks.every(b => b.type === type) ? 'text' : type;
+  for (const b of blocks) if (b.type !== next) update(b.id, { type: next });
+  if (anchorNode?.isConnected && focusNode?.isConnected) sel.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+  updateToolbar();
+}
+
 function setType(type: BlockType) {
-  if (selectionAcrossLines()) return;
+  const across = selectionAcrossLines();
+  if (across) return setTypeAcross(across, type);
   const el = currentBlockEl();
   if (!el) return;
   flushText();
@@ -955,11 +970,12 @@ function updateToolbar() {
 function onKeyDown(el: HTMLElement, e: KeyboardEvent) {
   const ctrl = e.ctrlKey || e.metaKey;
   const line = lineOf(el);
-  if (e.isComposing || selectionAcrossLines()) return;
+  if (e.isComposing) return;
   if (ctrl && e.shiftKey && ['Digit7', 'Digit8', 'Digit9'].includes(e.code)) {
     e.preventDefault();
     return setType(({ Digit7: 'number', Digit8: 'bullet', Digit9: 'todo' } as Record<string, BlockType>)[e.code]);
   }
+  if (selectionAcrossLines()) return;
   if (ctrl && e.shiftKey && e.code === 'KeyX') {
     e.preventDefault();
     return format('strikeThrough');
